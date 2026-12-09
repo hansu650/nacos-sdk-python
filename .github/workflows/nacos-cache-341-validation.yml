@@ -1,0 +1,60 @@
+name: Nacos cache review validation
+
+on:
+  push:
+    branches: [validation/nacos-cache-341-20261209]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.12', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3e4bf518ead49ac4a3defa28126e77adc3a52667
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install test dependencies
+        run: python -m pip install -r requirements.txt pytest ruff==0.15.5
+      - name: Verify the tested revision and environment
+        run: |
+          test "$(git rev-parse HEAD)" = "3e4bf518ead49ac4a3defa28126e77adc3a52667"
+          python -c "import platform; import v2.nacos.naming.cache.service_info_cache as m; print(platform.platform()); print(platform.python_version()); print(m.__file__)"
+          python -m pip check
+      - name: Run configured lint
+        run: |
+          python -m ruff check --select F --ignore F401 --exclude "*/grpcauto/*" v2/
+          python -m ruff check --select F test/test_naming_cache_persistence.py
+      - name: Run the complete offline unit suite
+        run: python -m unittest discover -s test -p "test_*.py" -v
+      - name: Confirm long-key tests reject the previously reviewed implementation
+        if: matrix.python-version == '3.13'
+        shell: bash
+        run: |
+          git show 4f1eed00751cef060a0c72f185143759f5c1f2b6:v2/nacos/naming/cache/service_info_cache.py > v2/nacos/naming/cache/service_info_cache.py
+          set +e
+          python -m pytest test/test_naming_cache_persistence.py -q -k long_ --junitxml=negative.xml > negative.log 2>&1
+          negative_status=$?
+          set -e
+          git restore v2/nacos/naming/cache/service_info_cache.py
+          tail -n 18 negative.log
+          test "$negative_status" -eq 1
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("negative.xml").findall(".//testcase")
+          assert len(cases) == 5, len(cases)
+          assert all(case.find("failure") is not None for case in cases)
+          print("All five long-key cases fail with the previous PR implementation.")
+          PY
+          git diff --exit-code
